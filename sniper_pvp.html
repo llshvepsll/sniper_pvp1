@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>1v1 Snow Stealth Sniper Prototype</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: sans-serif; background: #000; }
+        canvas { display: block; }
+        
+        /* UI Overlays */
+        #ui-container {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; /* Let clicks pass through to canvas/controls unless on buttons */
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+        }
+        
+        /* Lobby UI */
+        #lobby-ui {
+            background: rgba(255, 255, 255, 0.9); padding: 30px; border-radius: 10px;
+            text-align: center; pointer-events: auto; box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+        input, button { padding: 10px; margin: 5px; font-size: 16px; }
+        button { cursor: pointer; background: #333; color: white; border: none; border-radius: 4px;}
+        button:hover { background: #555; }
+        button:disabled { background: #999; cursor: not-allowed; }
+        #status-msg { margin-top: 15px; font-weight: bold; color: #333; }
+        #game-msgs { position: absolute; top: 20px; width: 100%; text-align: center; color: red; font-size: 24px; font-weight: bold; text-shadow: 1px 1px 2px black; pointer-events: none; }
+
+        /* Mobile Controls */
+        #mobile-controls-container {
+            display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none;
+        }
+        #joystick-zone { position: absolute; bottom: 50px; left: 50px; width: 150px; height: 150px; pointer-events: auto; }
+        #shoot-btn-mobile { position: absolute; bottom: 80px; right: 50px; width: 80px; height: 80px; background: rgba(255, 0, 0, 0.5); border-radius: 50%; border: 2px solid white; pointer-events: auto; }
+        #shoot-btn-mobile:active { background: rgba(255, 0, 0, 0.8); }
+    </style>
+</head>
+<body>
+
+    <div id="ui-container">
+        <div id="game-msgs"></div>
+        <div id="lobby-ui">
+            <h2>Sniper Stealth 1v1</h2>
+            <p>Your ID: <span id="my-id">Generating...</span></p>
+            <div>
+                <input type="text" id="friend-id-input" placeholder="Enter Friend ID">
+                <button id="connect-btn">Connect</button>
+            </div>
+            <div id="status-msg">Waiting for connection...</div>
+            <button id="start-game-btn" disabled style="display:none; margin-top: 20px; width: 100%; font-size: 18px; background: #28a745;">START GAME</button>
+        </div>
+    </div>
+
+    <div id="mobile-controls-container">
+        <div id="joystick-zone"></div>
+        <button id="shoot-btn-mobile"></button>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r134/three.min.js"></script>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/nipplejs/0.10.1/nipplejs.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/simplex-noise/2.4.0/simplex-noise.min.js"></script>
+
+    <script>
+        // ==============================================
+        // --- GLOBAL VARIABLES & CONFIG ---
+        // ==============================================
+        let isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+        let gameState = 'lobby'; // 'lobby' or 'playing'
+        let isHost = false;
+        
+        // Networking
+        let peer, conn;
+        const myIdSpan = document.getElementById('my-id');
+        const statusMsg = document.getElementById('status-msg');
+        const startBtn = document.getElementById('start-game-btn');
+
+        // Three.js essentials
+        let scene, camera, renderer, clock;
+        let simplex = new SimplexNoise();
+
+        // Game Objects
+        let localPlayer, remotePlayer;
+        let cameraPivot; // For 3rd person view control
+        let terrainMesh;
+        const bullets = []; // For visual tracers
+
+        // Inputs
+        const keys = { w: false, a: false, s: false, d: false };
+        let mobileMoveData = { x: 0, y: 0 }; // Normalized joystick data
+        let mouseLook = { x: 0, y: 0 };
+
+        // Config parameters
+        const WORLD_SIZE = 500;
+        const MOVE_SPEED = 15;
+        const LOOK_SPEED_PC = 0.002;
+        const LOOK_SPEED_MOBILE = 0.05;
+
+        // ==============================================
+        // --- 1. NETWORKING (PeerJS) LOBBY LOGIC ---
+        // ==============================================
+
+        function initPeer() {
+            peer = new Peer(); // Auto-generate ID
+
+            peer.on('open', (id) => {
+                myIdSpan.textContent = id;
+            });
+
+            peer.on('connection', (connection) => {
+                if (conn) {
+                    connection.close(); // Already have a peer
+                    return;
+                }
+                conn = connection;
+                isHost = true; // We accepted a connection, so we are host
+                setupConnectionHandlers();
+                statusMsg.textContent = "Player joined! Waiting for host to start...";
+                statusMsg.style.color = "green";
+                startBtn.style.display = 'block';
+                startBtn.disabled = false;
+            });
+
+            peer.on('error', (err) => {
+                console.error(err);
+                statusMsg.textContent = "Connection Error: " + err.type;
+            });
+        }
+
+        document.getElementById('connect-btn').addEventListener('click', () => {
+            const friendId = document.getElementById('friend-id-input').value;
+            if (!friendId) return;
+            statusMsg.textContent = "Connecting...";
+            conn = peer.connect(friendId);
+            isHost = false;
+            setupConnectionHandlers();
+        });
+
+        startBtn.addEventListener('click', () => {
+            if(!isHost || !conn) return;
+            // Signal peer to start
+            conn.send({ type: 'START_GAME' });
+            transitionToGame();
+        });
+
+        function setupConnectionHandlers() {
+            conn.on('open', () => {
+                statusMsg.textContent = isHost ? "Connected. Ready to start." : "Connected! Waiting for host...";
+                statusMsg.style.color = "green";
+            });
+
+            conn.on('data', (data) => handleNetworkData(data));
+
+            conn.on('close', () => {
+                statusMsg.textContent = "Connection closed.";
+                statusMsg.style.color = "red";
+                if(gameState === 'playing') {
+                    showGameMessage("Opponent Disconnected");
+                    if(remotePlayer) scene.remove(remotePlayer.mesh);
+                    remotePlayer = null;
+                }
+                resetLobby();
+            });
+        }
+
+        function resetLobby() {
+            conn = null;
+            isHost = false;
+            startBtn.style.display = 'none';
+            startBtn.disabled = true;
+            setTimeout(() => {
+               if(gameState !== 'playing') statusMsg.textContent = "Waiting for connection...";
+            }, 2000);
+        }
+
+        function transitionToGame() {
+            gameState = 'playing';
+            document.getElementById('lobby-ui').style.display = 'none';
+            document.getElementById('ui-container').style.pointerEvents = 'none';
+            
+            // Initialize the 3D world if not already done
+            if (!scene) initGameWorld();
+            
+            respawnPlayers();
+
+            if (isMobile) {
+                setupMobileControls();
+            } else {
+                // PC: Request pointer lock for FPS-style controls
+                renderer.domElement.requestPointerLock = renderer.domElement.requestPointerLock || renderer.domElement.mozRequestPointerLock;
+                renderer.domElement.onclick = () => renderer.domElement.requestPointerLock();
+            }
+        }
+
+        function showGameMessage(msg) {
+            const msgDiv = document.getElementById('game-msgs');
+            msgDiv.textContent = msg;
+            setTimeout(() => { msgDiv.textContent = ''; }, 3000);
+        }
+
+        // ==============================================
+        // --- 2. THREE.JS ENVIRONMENT SETUP ---
+        // ==============================================
+
+        function initGameWorld() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0xd6e4ff); // Light blue snowy sky
+            scene.fog = new THREE.FogExp2(0xd6e4ff, 0.005); // Fog for stealth/atmosphere
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+            clock = new THREE.Clock();
+
+            // Lights
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            dirLight.position.set(100, 200, 100);
+            dirLight.castShadow = true;
+            dirLight.shadow.camera.top = WORLD_SIZE/2; dirLight.shadow.camera.bottom = -WORLD_SIZE/2;
+            dirLight.shadow.camera.left = -WORLD_SIZE/2; dirLight.shadow.camera.right = WORLD_SIZE/2;
+            scene.add(dirLight);
+
+            createTerrain();
+            createTrees();
+            createSnowParticles();
+            createPlayers();
+            setupInputs();
+            
+            window.addEventListener('resize', onWindowResize, false);
+            animate();
+        }
+
+        function createTerrain() {
+            const geometry = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 100, 100);
+            geometry.rotateX(-Math.PI / 2);
+
+            const vertices = geometry.attributes.position.array;
+            for (let i = 0; i < vertices.length; i += 3) {
+                const x = vertices[i];
+                const z = vertices[i + 2];
+                // Noise based height map
+                let h = simplex.noise2D(x / 150, z / 150) * 20; // Base hills
+                h += simplex.noise2D(x / 50, z / 50) * 5; // Detail
+                vertices[i + 1] = Math.max(0, h); // Keep above sea level
+            }
+            geometry.computeVertexNormals();
+
+            const material = new THREE.MeshStandardMaterial({ 
+                color: 0xffffff, 
+                roughness: 1.0,
+                metalness: 0.0,
+            });
+            terrainMesh = new THREE.Mesh(geometry, material);
+            terrainMesh.receiveShadow = true;
+            scene.add(terrainMesh);
+        }
+
+        // Helper to get terrain height at specific coordinates
+        function getTerrainHeight(x, z) {
+            if(x < -WORLD_SIZE/2 || x > WORLD_SIZE/2 || z < -WORLD_SIZE/2 || z > WORLD_SIZE/2) return 0;
+            // Re-evaluating noise used in generation. 
+            // Note: For perfect accuracy, we should use raycasting down onto the terrain mesh, 
+            // but noise recalculation is faster and good enough for a prototype.
+            let h = simplex.noise2D(x / 150, z / 150) * 20;
+            h += simplex.noise2D(x / 50, z / 50) * 5;
+            return Math.max(0, h);
+        }
+
+        function createTrees() {
+            const treeMat = new THREE.MeshStandardMaterial({ color: 0x2d4c1e, roughness: 0.9 });
+            const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3f2f });
+
+            for (let i = 0; i < 100; i++) {
+                const treeGroup = new THREE.Group();
+                
+                // Simple low-poly pine
+                const leaves = new THREE.Mesh(new THREE.ConeGeometry(3, 8, 6), treeMat);
+                leaves.position.y = 5;
+                leaves.castShadow = true;
+                treeGroup.add(leaves);
+
+                const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.8, 2, 6), trunkMat);
+                trunk.position.y = 1;
+                trunk.castShadow = true;
+                treeGroup.add(trunk);
+
+                // Random position
+                const x = (Math.random() - 0.5) * WORLD_SIZE * 0.8;
+                const z = (Math.random() - 0.5) * WORLD_SIZE * 0.8;
+                treeGroup.position.set(x, getTerrainHeight(x,z), z);
+                
+                // Don't place trees in the very center spawn area
+                if(treeGroup.position.length() > 20) {
+                     scene.add(treeGroup);
+                }
+            }
+        }
+
+        let snowParticles;
+        function createSnowParticles() {
+            const particleCount = 5000;
+            const geometry = new THREE.BufferGeometry();
+            const positions = [];
+            for (let i = 0; i < particleCount; i++) {
+                positions.push((Math.random() - 0.5) * WORLD_SIZE); // x
+                positions.push(Math.random() * 100 + 50);          // y (start high)
+                positions.push((Math.random() - 0.5) * WORLD_SIZE); // z
+            }
+            geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+            const material = new THREE.PointsMaterial({ color: 0xffffff, size: 0.5, transparent: true, opacity: 0.8 });
+            snowParticles = new THREE.Points(geometry, material);
+            scene.add(snowParticles);
+        }
+
+        function updateSnow(delta) {
+            const positions = snowParticles.geometry.attributes.position.array;
+            for (let i = 1; i < positions.length; i += 3) {
+                positions[i] -= delta * 10; // Fall speed
+                // Reset if hit ground or below
+                if (positions[i] < 0) {
+                    positions[i] = 150;
+                }
+            }
+            snowParticles.geometry.attributes.position.needsUpdate = true;
+        }
+
+        // ==============================================
+        // --- 3. PLAYER OBJECTS & CONTROL SETUP ---
+        // ==============================================
+
+        function createPlayers() {
+            // --- REPLACE WITH GLTF ---
+            // To use GLTF:
+            // 1. const loader = new THREE.GLTFLoader();
+            // 2. loader.load('path/to/soldier.glb', (gltf) => { 
+            //      const model = gltf.scene; 
+            //      // Adjust scale/rotation here
+            //      localPlayer.mesh.add(model); // Add to the container mesh
+            //      // Do same for remotePlayer when creating it
+            // });
+
+            // Placeholder Geometry (Capsule represents a human)
+            const playerGeo = new THREE.CapsuleGeometry(1, 3, 8, 16);
+            
+            // Local Player
+            const localMat = new THREE.MeshStandardMaterial({ color: 0x00ff00 }); // Green for self
+            localPlayer = {
+                mesh: new THREE.Mesh(playerGeo, localMat),
+                health: 100
+            };
+            localPlayer.mesh.castShadow = true;
+            scene.add(localPlayer.mesh);
+
+            // 3rd Person Camera Setup
+            cameraPivot = new THREE.Object3D();
+            localPlayer.mesh.add(cameraPivot); // Pivot attaches to player
+            cameraPivot.position.y = 2; // Eye level
+            cameraPivot.add(camera); // Camera attaches to pivot
+            camera.position.set(0, 1.5, -5); // Offset behind player
+            camera.lookAt(cameraPivot.position);
+
+            // Remote Player (initially hidden until connection confirms)
+            const remoteMat = new THREE.MeshStandardMaterial({ color: 0xff0000 }); // Red for enemy
+            remotePlayer = {
+                mesh: new THREE.Mesh(playerGeo, remoteMat),
+            };
+            remotePlayer.mesh.castShadow = true;
+            scene.add(remotePlayer.mesh);
+            // Ensure remote player is far away initially
+            remotePlayer.mesh.position.set(9999,0,9999);
+        }
+
+        function respawnPlayers() {
+            // Simple spawn logic: Host on one side, client on other
+            const spawnZ = isHost ? -100 : 100;
+            localPlayer.mesh.position.set(0, getTerrainHeight(0, spawnZ), spawnZ);
+            localPlayer.mesh.rotation.set(0, isHost ? 0 : Math.PI, 0); // Face each other
+            cameraPivot.rotation.x = 0; // Reset look up/down
+        }
+
+        function setupInputs() {
+            if (isMobile) return; // Mobile setup is separate
+
+            // PC Controls
+            document.addEventListener('keydown', (e) => { keys[e.key.toLowerCase()] = true; });
+            document.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+            document.addEventListener('mousemove', (e) => {
+                if (document.pointerLockElement === renderer.domElement) {
+                    mouseLook.x = e.movementX;
+                    mouseLook.y = e.movementY;
+                }
+            });
+            document.addEventListener('mousedown', (e) => {
+               if(gameState === 'playing' && document.pointerLockElement === renderer.domElement && e.button === 0) {
+                   shoot();
+               }
+            });
+        }
+
+        function setupMobileControls() {
+            document.getElementById('mobile-controls-container').style.display = 'block';
+            
+            // NippleJS Joystick
+            const joystick = nipplejs.create({
+                zone: document.getElementById('joystick-zone'),
+                mode: 'static',
+                position: { left: '50%', top: '50%' },
+                color: 'white'
+            });
+
+            joystick.on('move', (evt, data) => {
+                if(data.vector) {
+                    // NippleJS vector y is inverted relative to 3D world z
+                    mobileMoveData.x = data.vector.x;
+                    mobileMoveData.y = -data.vector.y; 
+                }
+            });
+            joystick.on('end', () => { mobileMoveData = {x:0, y:0}; });
+
+            // Mobile Shoot Button
+            const shootBtn = document.getElementById('shoot-btn-mobile');
+            shootBtn.addEventListener('touchstart', (e) => {
+                 e.preventDefault(); // Prevent phantom mouse clicks
+                 shoot(); 
+            });
+
+            // Mobile Touch Look (Simple swipe on right side of screen)
+            let touchStartX = 0;
+            renderer.domElement.addEventListener('touchstart', (e) => {
+                if (e.touches[0].clientX > window.innerWidth / 2) {
+                    touchStartX = e.touches[0].clientX;
+                }
+            }, false);
+            renderer.domElement.addEventListener('touchmove', (e) => {
+                 if (e.touches[0].clientX > window.innerWidth / 2) {
+                     const deltaX = e.touches[0].clientX - touchStartX;
+                     localPlayer.mesh.rotation.y -= deltaX * LOOK_SPEED_MOBILE;
+                     touchStartX = e.touches[0].clientX;
+                 }
+            }, false);
+        }
+
+
+        // ==============================================
+        // --- 4. GAME MECHANICS & LOOP ---
+        // ==============================================
+
+        function shoot() {
+            if(gameState !== 'playing') return;
+
+            // Raycast from camera center forward
+            const raycaster = new THREE.Raycaster();
+            raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+
+            // Visualize shot (Tracer)
+            visualizeShot(raycaster.ray);
+            
+            // Send shoot event to peer for their visuals
+            sendNetworkData({ type: 'SHOOT', origin: raycaster.ray.origin, direction: raycaster.ray.direction });
+
+            // Check hit on remote player
+            if (remotePlayer) {
+                const intersects = raycaster.intersectObject(remotePlayer.mesh);
+                if (intersects.length > 0) {
+                    console.log("Hit remote player!");
+                    // Notify peer they were hit
+                    sendNetworkData({ type: 'HIT' });
+                    showGameMessage("You hit them!");
+                }
+            }
+        }
+
+        // Simple visual tracer
+        function visualizeShot(ray) {
+            const material = new THREE.LineBasicMaterial({ color: 0xffff00, transparent: true, opacity: 0.8 });
+            const points = [];
+            points.push(ray.origin.clone().add(new THREE.Vector3(0, -0.5, 0))); // Start slightly below camera (weapon pos)
+            points.push(ray.origin.clone().add(ray.direction.clone().multiplyScalar(100))); // End far away
+            const geometry = new THREE.BufferGeometry().setFromPoints(points);
+            const line = new THREE.Line(geometry, material);
+            scene.add(line);
+            // Remove tracer after short duration
+            setTimeout(() => scene.remove(line), 100);
+        }
+
+
+        function updateLocalPlayer(delta) {
+            // Movement Direction relative to player rotation
+            const moveDir = new THREE.Vector3(0, 0, 0);
+
+            if (isMobile) {
+                moveDir.x = mobileMoveData.x;
+                moveDir.z = mobileMoveData.y;
+            } else {
+                // PC WASD
+                if (keys.w) moveDir.z -= 1;
+                if (keys.s) moveDir.z += 1;
+                if (keys.a) moveDir.x -= 1;
+                if (keys.d) moveDir.x += 1;
+            }
+            
+            // Normalize if moving diagonally
+            if (moveDir.lengthSq() > 0) moveDir.normalize();
+
+            // Translate movement to world space based on player rotation
+            moveDir.applyEuler(new THREE.Euler(0, localPlayer.mesh.rotation.y, 0));
+
+            // Apply movement
+            const newPos = localPlayer.mesh.position.clone().add(moveDir.multiplyScalar(MOVE_SPEED * delta));
+            
+            // Clamp to world boundaries
+            newPos.x = Math.max(-WORLD_SIZE/2, Math.min(WORLD_SIZE/2, newPos.x));
+            newPos.z = Math.max(-WORLD_SIZE/2, Math.min(WORLD_SIZE/2, newPos.z));
+
+            // Snap to terrain height
+            newPos.y = getTerrainHeight(newPos.x, newPos.z);
+            localPlayer.mesh.position.copy(newPos);
+
+            // PC Rotation (Mouse Look)
+            if (!isMobile && document.pointerLockElement === renderer.domElement) {
+                // Yaw (Left/Right) - rotates the player mesh
+                localPlayer.mesh.rotation.y -= mouseLook.x * LOOK_SPEED_PC;
+                // Pitch (Up/Down) - rotates the camera pivot
+                cameraPivot.rotation.x -= mouseLook.y * LOOK_SPEED_PC;
+                // Clamp pitch so you don't flip over
+                cameraPivot.rotation.x = Math.max(-Math.PI / 3, Math.min(Math.PI / 3, cameraPivot.rotation.x));
+                // Reset mouse deltas
+                mouseLook.x = 0; mouseLook.y = 0;
+            }
+        }
+
+        let networkUpdateTick = 0;
+        function sendNetworkData(data) {
+            if (conn && conn.open) {
+                conn.send(data);
+            }
+        }
+
+        // Main Network Loop function to send position updates
+        function broadcastPlayerState() {
+            networkUpdateTick++;
+            // Send update every 3rd frame (~20fps) to save bandwidth
+            if (networkUpdateTick % 3 === 0) {
+                sendNetworkData({
+                    type: 'UPDATE',
+                    pos: localPlayer.mesh.position,
+                    rotY: localPlayer.mesh.rotation.y
+                });
+            }
+        }
+
+        function handleNetworkData(data) {
+            switch (data.type) {
+                case 'START_GAME':
+                    transitionToGame();
+                    break;
+                case 'UPDATE':
+                    if (remotePlayer && data.pos) {
+                        // For prototype, direct update. For better results, use LERP (Linear Interpolation) here.
+                        // e.g., remotePlayer.mesh.position.lerp(data.pos, 0.2);
+                        remotePlayer.mesh.position.copy(data.pos);
+                        remotePlayer.mesh.rotation.y = data.rotY;
+                    }
+                    break;
+                case 'SHOOT':
+                    // Visualize opponent's shot
+                    const ray = new THREE.Ray(new THREE.Vector3().copy(data.origin), new THREE.Vector3().copy(data.direction));
+                    visualizeShot(ray);
+                    break;
+                case 'HIT':
+                    // We were hit!
+                    showGameMessage("YOU DIED!");
+                    // Simple respawn after delay
+                    setTimeout(() => respawnPlayers(), 3000);
+                    break;
+            }
+        }
+
+        function onWindowResize() {
+            if(!camera) return;
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            if(gameState === 'playing') {
+                const delta = clock.getDelta();
+                updateLocalPlayer(delta);
+                updateSnow(delta);
+                broadcastPlayerState();
+                renderer.render(scene, camera);
+            }
+        }
+
+        // Start the application
+        initPeer();
+
+    </script>
+</body>
+</html>
